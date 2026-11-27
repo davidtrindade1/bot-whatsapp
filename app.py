@@ -279,18 +279,29 @@ def handle_message(phone: str, name: str, msg: dict) -> None:
                 f"Para assumir: pausar {phone}\n"
                 f"Para responder: responder {phone} <mensagem>"
             )
-    except anthropic.AuthenticationError:
-        log.exception("Chave do Claude inválida")
-        event("❌ Chave do Claude (ANTHROPIC_API_KEY) inválida")
-        notify_owner("⚠️ O bot não conseguiu responder: a ANTHROPIC_API_KEY no Railway é inválida.")
-    except anthropic.APIStatusError as e:
-        log.exception("Erro na API do Claude")
-        event(f"❌ Erro na API do Claude: {e.status_code} {e.message[:200]}")
-        notify_owner(f"⚠️ Erro na API do Claude ao responder {phone}: {e.status_code} {e.message[:200]}")
     except Exception as e:
-        log.exception("Falha ao processar mensagem de %s", phone)
-        event(f"❌ Erro ao processar mensagem de {phone}: {type(e).__name__}: {str(e)[:200]}")
-        notify_owner(f"⚠️ Erro ao responder {phone}: {type(e).__name__}: {str(e)[:200]}")
+        handle_failure(phone, name, e)
+
+
+FALLBACK_REPLY = {
+    "pt": "Olá! Recebi sua mensagem 😊 O David vai te responder em breve.",
+    "es": "¡Hola! Recibí tu mensaje 😊 David te responderá pronto.",
+}
+
+
+def handle_failure(phone: str, name: str, error: Exception) -> None:
+    """Quando a IA falha: avisa o cliente com uma mensagem padrão e registra o erro."""
+    lang = "pt" if (country_of(phone) or "Brasil") == "Brasil" else "es"
+    send_whatsapp(phone, FALLBACK_REPLY[lang])
+    log.error("Falha ao responder %s", phone, exc_info=error)
+    if isinstance(error, anthropic.AuthenticationError):
+        problem = "a chave do Claude (ANTHROPIC_API_KEY) no Railway é inválida"
+    elif isinstance(error, anthropic.APIStatusError):
+        problem = f"erro na API do Claude: {error.status_code} {error.message[:200]}"
+    else:
+        problem = f"{type(error).__name__}: {str(error)[:200]}"
+    event(f"❌ Não consegui responder {phone}: {problem}")
+    notify_owner(f"⚠️ {name} ({phone}) recebeu a resposta padrão porque {problem}.")
 
 
 def valid_signature(raw_body: bytes, header: str | None) -> bool:

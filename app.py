@@ -1,0 +1,278 @@
+"""
+Bot de WhatsApp para atendimento de um professor de idiomas.
+
+Fluxo:
+  WhatsApp (Cloud API da Meta) --webhook--> este servidor --> API do Claude --> resposta no WhatsApp
+
+Comandos que o professor pode mandar do próprio celular (número em OWNER_PHONE)
+para o número do bot:
+  pausar 5511999999999            -> o bot para de responder esse aluno (você assume)
+  retomar 5511999999999           -> o bot volta a responder esse aluno
+  responder 5511999999999 texto   -> envia "texto" para o aluno pelo número do bot
+"""
+
+import hashlib
+import hmac
+import logging
+import os
+import re
+import sqlite3
+import threading
+from pathlib import Path
+
+import anthropic
+import requests
+from dotenv import load_dotenv
+from flask import Flask, abort, request
+
+load_dotenv()
+
+# --- Configuração (vem do arquivo .env) --------------------------------------
+WHATSAPP_TOKEN = os.environ["WHATSAPP_TOKEN"]          # token de acesso da Meta
+PHONE_NUMBER_ID = os.environ["PHONE_NUMBER_ID"]        # ID do número na Meta
+VERIFY_TOKEN = os.environ["VERIFY_TOKEN"]              # senha que você inventa para o webhook
+APP_SECRET = os.environ.get("APP_SECRET", "")          # "Chave secreta do app" da Meta
+OWNER_PHONE = os.environ.get("OWNER_PHONE", "")        # seu celular, ex.: 5511999999999
+GRAPH_VERSION = os.environ.get("GRAPH_VERSION", "v21.0")
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")
+HISTORY_LIMIT = 20  # quantas mensagens anteriores de cada aluno o bot lembra
+
+BASE_DIR = Path(__file__).parent
+DB_PATH = BASE_DIR / "conversas.db"
+KNOWLEDGE = (BASE_DIR / "conhecimento.md").read_text(encoding="utf-8")
+HANDOFF_MARKER = "[[ENCAMINHAR]]"
+
+SYSTEM_PROMPT = f"""Você atende pelo WhatsApp seguindo a base de conhecimento e as instruções abaixo, \
+escritas pelo próprio David. Elas definem quem você é, o que pode dizer e quando encaminhar para ele.
+
+<base_de_conhecimento>
+{KNOWLEDGE}
+</base_de_conhecimento>
+
+Regras técnicas do sistema de mensagens:
+- Escreva apenas a mensagem que será enviada ao cliente, em um único bloco de texto.
+- Formatação do WhatsApp: *negrito* com um asterisco; não use títulos (#), tabelas nem links em Markdown.
+- Use somente as informações da base de conhecimento. O que não estiver nela é desconhecido.
+- Responda no idioma em que o cliente escrever. Antes da primeira mensagem do cliente, use o \
+país indicado pelo código do telefone (quando informado) para escolher o idioma.
+- Quando a conversa precisar ser encaminhada para David (seção "Quando encaminhar para David"), avise o cliente na mensagem \
+e termine com uma linha no formato {HANDOFF_MARKER} motivo e resumo do contexto em uma frase \
+(esta linha é removida antes do envio e enviada só para David)."""
+
+COUNTRY_CODES = {  # usado para dar uma dica de país/idioma ao bot
+    "55": "Brasil", "51": "Peru", "57": "Colômbia", "56": "Chile", "595": "Paraguai",
+    "54": "Argentina", "598": "Uruguai", "591": "Bolívia", "52": "México", "34": "Espanha",
+}
+
+
+def country_of(phone: str) -> str | None:
+    for code in sorted(COUNTRY_CODES, key=len, reverse=True):
+        if phone.startswith(code):
+            return COUNTRY_CODES[code]
+    return None
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("bot")
+
+app = Flask(__name__)
+claude = anthropic.Anthropic()  # lê ANTHROPIC_API_KEY do ambiente
+db_lock = threading.Lock()
+seen_message_ids: set[str] = set()
+
+
+# --- Banco de dados (histórico e pausas) -------------------------------------
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS mensagens ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, telefone TEXT, papel TEXT, texto TEXT,"
+        " criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+    )
+    conn.execute("CREATE TABLE IF NOT EXISTS pausados (telefone TEXT PRIMARY KEY)")
+    return conn
+
+
+def save_message(phone: str, role: str, text: str) -> None:
+    with db_lock, db() as conn:
+        conn.execute(
+            "INSERT INTO mensagens (telefone, papel, texto) VALUES (?, ?, ?)",
+            (phone, role, text),
+        )
+
+
+def load_history(phone: str) -> list[dict]:
+    with db_lock, db() as conn:
+        rows = conn.execute(
+            "SELECT papel, texto FROM mensagens WHERE telefone = ? ORDER BY id DESC LIMIT ?",
+            (phone, HISTORY_LIMIT),
+        ).fetchall()
+    history = [{"role": r, "content": t} for r, t in reversed(rows)]
+    while history and history[0]["role"] != "user":  # a conversa precisa começar pelo aluno
+        history.pop(0)
+    return history
+
+
+def set_paused(phone: str, paused: bool) -> None:
+    with db_lock, db() as conn:
+        if paused:
+            conn.execute("INSERT OR IGNORE INTO pausados VALUES (?)", (phone,))
+        else:
+            conn.execute("DELETE FROM pausados WHERE telefone = ?", (phone,))
+
+
+def is_paused(phone: str) -> bool:
+    with db_lock, db() as conn:
+        return conn.execute("SELECT 1 FROM pausados WHERE telefone = ?", (phone,)).fetchone() is not None
+
+
+# --- WhatsApp ----------------------------------------------------------------
+def send_whatsapp(to: str, text: str) -> None:
+    resp = requests.post(
+        f"https://graph.facebook.com/{GRAPH_VERSION}/{PHONE_NUMBER_ID}/messages",
+        headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
+        json={"messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": text}},
+        timeout=30,
+    )
+    if resp.status_code >= 400:
+        log.error("Erro ao enviar para %s: %s %s", to, resp.status_code, resp.text)
+
+
+def notify_owner(text: str) -> None:
+    if OWNER_PHONE:
+        send_whatsapp(OWNER_PHONE, text)
+
+
+# --- Claude ------------------------------------------------------------------
+def ask_claude(history: list[dict], phone: str) -> str:
+    country = country_of(phone)
+    messages = list(history)
+    if country:
+        # Mensagem de sistema no fim da conversa: informa o país sem alterar o histórico salvo.
+        messages.append({"role": "system", "content": f"Código do telefone do cliente: {country} (a nacionalidade pode ser outra)."})
+    response = claude.beta.messages.create(
+        model=CLAUDE_MODEL,
+        max_tokens=2000,
+        system=[{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
+        messages=messages,
+        output_config={"effort": "low"},  # conversa simples: respostas rápidas e baratas
+        # Se o modelo principal recusar por engano, a API tenta outro modelo automaticamente.
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+    )
+    if response.stop_reason == "refusal":
+        return f"Vou passar sua mensagem para o David, tudo bem? 🙂\n{HANDOFF_MARKER} a assistente não conseguiu responder automaticamente."
+    return "".join(b.text for b in response.content if b.type == "text").strip()
+
+
+# --- Lógica principal --------------------------------------------------------
+def handle_owner_command(text: str) -> bool:
+    """Trata comandos do professor. Retorna True se era um comando."""
+    m = re.match(r"^\s*(pausar|retomar|responder)\s+\+?(\d{10,15})\s*(.*)$", text, re.I | re.S)
+    if not m:
+        return False
+    command, phone, rest = m.group(1).lower(), m.group(2), m.group(3).strip()
+    if command == "pausar":
+        set_paused(phone, True)
+        notify_owner(f"✅ Bot pausado para {phone}. Use: responder {phone} <mensagem>")
+    elif command == "retomar":
+        set_paused(phone, False)
+        notify_owner(f"✅ Bot voltou a responder {phone}.")
+    elif rest:
+        send_whatsapp(phone, rest)
+        save_message(phone, "assistant", rest)
+        notify_owner(f"✅ Enviado para {phone}.")
+    return True
+
+
+def handle_message(phone: str, name: str, msg: dict) -> None:
+    try:
+        if msg.get("type") != "text":
+            if not is_paused(phone):
+                send_whatsapp(phone, "Por enquanto só consigo ler mensagens de texto 🙂 Pode me escrever?")
+            return
+
+        text = msg["text"]["body"]
+
+        if OWNER_PHONE and phone == OWNER_PHONE:
+            if not handle_owner_command(text):
+                notify_owner(
+                    "Comandos:\n"
+                    "• pausar 5511999999999\n"
+                    "• retomar 5511999999999\n"
+                    "• responder 5511999999999 sua mensagem"
+                )
+            return
+
+        save_message(phone, "user", text)
+
+        if is_paused(phone):
+            notify_owner(f"💬 {name} ({phone}) [bot pausado]:\n{text}")
+            return
+
+        reply = ask_claude(load_history(phone), phone)
+        reply, _, reason = reply.partition(HANDOFF_MARKER)
+        reply, reason = reply.strip(), reason.strip()
+        needs_human = bool(_)
+
+        if reply:
+            send_whatsapp(phone, reply)
+            save_message(phone, "assistant", reply)
+
+        if needs_human:
+            country = country_of(phone) or "país desconhecido"
+            notify_owner(
+                f"🔔 {name} ({phone}, {country}) precisa de você.\n"
+                f"Motivo: {reason or 'não informado'}\n"
+                f"Última mensagem: {text}\n\n"
+                f"Para assumir: pausar {phone}\n"
+                f"Para responder: responder {phone} <mensagem>"
+            )
+    except Exception:
+        log.exception("Falha ao processar mensagem de %s", phone)
+
+
+def valid_signature(raw_body: bytes, header: str | None) -> bool:
+    if not APP_SECRET:
+        return True  # sem APP_SECRET configurado, não verifica (não recomendado em produção)
+    expected = "sha256=" + hmac.new(APP_SECRET.encode(), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, header or "")
+
+
+# --- Rotas -------------------------------------------------------------------
+@app.get("/webhook")
+def verify():
+    """A Meta chama isto uma vez para confirmar que o webhook é seu."""
+    if request.args.get("hub.mode") == "subscribe" and request.args.get("hub.verify_token") == VERIFY_TOKEN:
+        return request.args.get("hub.challenge", ""), 200
+    abort(403)
+
+
+@app.post("/webhook")
+def receive():
+    if not valid_signature(request.get_data(), request.headers.get("X-Hub-Signature-256")):
+        abort(403)
+
+    data = request.get_json(silent=True) or {}
+    for entry in data.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+            names = {c["wa_id"]: c.get("profile", {}).get("name", "") for c in value.get("contacts", [])}
+            for msg in value.get("messages", []):
+                if msg["id"] in seen_message_ids:  # a Meta às vezes reenvia a mesma mensagem
+                    continue
+                seen_message_ids.add(msg["id"])
+                phone = msg["from"]
+                # Responde 200 na hora e processa em segundo plano (senão a Meta reenvia).
+                threading.Thread(
+                    target=handle_message, args=(phone, names.get(phone, phone), msg), daemon=True
+                ).start()
+    return "ok", 200
+
+
+@app.get("/")
+def health():
+    return "Bot do WhatsApp no ar ✅", 200
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))

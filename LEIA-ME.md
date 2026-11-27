@@ -16,6 +16,7 @@ quer se matricular, pagar ou falar com você, ele avisa no seu celular pessoal.
 - `pausar 5521988887777`: o bot para de responder esse aluno e você assume a conversa
 - `responder 5521988887777 Oi, aqui é o professor!`: envia a mensagem pelo número do bot
 - `retomar 5521988887777`: o bot volta a atender esse aluno
+- `apagar 5521988887777`: apaga o histórico do aluno (use quando alguém pedir a exclusão dos dados)
 
 Enquanto um aluno estiver pausado, as mensagens dele são encaminhadas para você.
 

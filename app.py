@@ -9,6 +9,7 @@ para o número do bot:
   pausar 5511999999999            -> o bot para de responder esse aluno (você assume)
   retomar 5511999999999           -> o bot volta a responder esse aluno
   responder 5511999999999 texto   -> envia "texto" para o aluno pelo número do bot
+  apagar 5511999999999            -> apaga o histórico do aluno (pedido de exclusão de dados)
 """
 
 import hashlib
@@ -128,6 +129,12 @@ def load_history(phone: str) -> list[dict]:
     return history
 
 
+def delete_history(phone: str) -> None:
+    with db_lock, db() as conn:
+        conn.execute("DELETE FROM mensagens WHERE telefone = ?", (phone,))
+        conn.execute("DELETE FROM pausados WHERE telefone = ?", (phone,))
+
+
 def set_paused(phone: str, paused: bool) -> None:
     with db_lock, db() as conn:
         if paused:
@@ -183,7 +190,7 @@ def ask_claude(history: list[dict], phone: str) -> str:
 # --- Lógica principal --------------------------------------------------------
 def handle_owner_command(text: str) -> bool:
     """Trata comandos do professor. Retorna True se era um comando."""
-    m = re.match(r"^\s*(pausar|retomar|responder)\s+\+?(\d{10,15})\s*(.*)$", text, re.I | re.S)
+    m = re.match(r"^\s*(pausar|retomar|responder|apagar)\s+\+?(\d{10,15})\s*(.*)$", text, re.I | re.S)
     if not m:
         return False
     command, phone, rest = m.group(1).lower(), m.group(2), m.group(3).strip()
@@ -193,6 +200,9 @@ def handle_owner_command(text: str) -> bool:
     elif command == "retomar":
         set_paused(phone, False)
         notify_owner(f"✅ Bot voltou a responder {phone}.")
+    elif command == "apagar":
+        delete_history(phone)
+        notify_owner(f"🗑️ Histórico de {phone} apagado.")
     elif rest:
         send_whatsapp(phone, rest)
         save_message(phone, "assistant", rest)
@@ -215,7 +225,8 @@ def handle_message(phone: str, name: str, msg: dict) -> None:
                     "Comandos:\n"
                     "• pausar 5511999999999\n"
                     "• retomar 5511999999999\n"
-                    "• responder 5511999999999 sua mensagem"
+                    "• responder 5511999999999 sua mensagem\n"
+                    "• apagar 5511999999999 (exclui o histórico do aluno)"
                 )
             return
 
@@ -296,6 +307,16 @@ def health():
     if not OWNER_PHONE:
         avisos.append("OWNER_PHONE não configurado (você não receberá avisos)")
     return "Bot do WhatsApp no ar ✅" + ("<br>" + "<br>".join(avisos) if avisos else ""), 200
+
+
+@app.get("/privacidade")
+def privacy_policy():
+    """Política de privacidade pública (a Meta exige o link para publicar o app)."""
+    html = (BASE_DIR / "privacidade.html").read_text(encoding="utf-8")
+    email = env("CONTACT_EMAIL")  # opcional: e-mail de contato exibido na página
+    html = html.replace("{{CONTATO_EMAIL}}", f" ou pelo e-mail {email}" if email else "")
+    html = html.replace("{{CONTATO_EMAIL_EXCLUSAO}}", f", ou escreva para {email}" if email else "")
+    return html, 200, {"Content-Type": "text/html; charset=utf-8"}
 
 
 if __name__ == "__main__":

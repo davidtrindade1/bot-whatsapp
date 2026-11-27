@@ -387,11 +387,23 @@ def diagnostics():
         scopes = {s.get("scope"): s.get("target_ids", []) for s in data.get("granular_scopes", [])}
         for needed in ("whatsapp_business_messaging", "whatsapp_business_management"):
             (ok if needed in scopes else bad)(f"Permissão {needed}")
-        wabas = scopes.get("whatsapp_business_management", [])
-        if not wabas:
-            bad("O token não está ligado a nenhuma conta do WhatsApp. Atribua a conta do WhatsApp ao usuário do sistema.")
+        wabas = list(scopes.get("whatsapp_business_management", []))
     else:
         bad(f"Não foi possível analisar o token: {graph_error(body)}")
+
+    # Conta informada manualmente (?waba=ID ou variável WABA_ID) ou descoberta pelas empresas do token
+    for extra in (request.args.get("waba", ""), env("WABA_ID")):
+        if extra.strip().isdigit() and extra.strip() not in wabas:
+            wabas.append(extra.strip())
+    if not wabas:
+        status, body = graph("GET", "me/businesses", fields="id")
+        for biz in body.get("data", []) if status == 200 else []:
+            for edge in ("owned_whatsapp_business_accounts", "client_whatsapp_business_accounts"):
+                s, b2 = graph("GET", f'{biz["id"]}/{edge}', fields="id")
+                wabas += [w["id"] for w in b2.get("data", []) if s == 200 and w["id"] not in wabas]
+    if not wabas:
+        bad("Não encontrei a conta do WhatsApp Business. Atribua a conta do WhatsApp ao usuário do sistema "
+            "(Controle total) ou informe o ID dela no endereço: &waba=ID_DA_CONTA")
 
     # 3. Cada conta tem o número? O app está inscrito para receber as mensagens?
     for waba in wabas:
@@ -411,7 +423,7 @@ def diagnostics():
             ok("Apps inscritos para receber mensagens: " + ", ".join(apps))
         else:
             bad("NENHUM app inscrito nesta conta: por isso as mensagens não chegam ao bot. "
-                f'<a href="?senha={VERIFY_TOKEN}&assinar=1">Clique aqui para corrigir</a>')
+                f'<a href="?senha={VERIFY_TOKEN}&waba={waba}&assinar=1">Clique aqui para corrigir</a>')
 
     page = "<br>".join(lines)
     return (f'<meta charset="utf-8"><meta name="viewport" content="width=device-width">'

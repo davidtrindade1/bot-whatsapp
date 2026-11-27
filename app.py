@@ -404,6 +404,17 @@ def diagnostics():
     if MISSING_VARS:
         bad("Variáveis faltando: " + ", ".join(MISSING_VARS))
 
+    # 0. A chave do Claude funciona? (listar modelos não gasta créditos)
+    try:
+        claude.models.retrieve(CLAUDE_MODEL)
+        ok(f"Chave do Claude válida (modelo {CLAUDE_MODEL} disponível)")
+    except anthropic.AuthenticationError:
+        bad("Chave do Claude INVÁLIDA: confira a ANTHROPIC_API_KEY no Railway")
+    except anthropic.APIStatusError as e:
+        bad(f"Chave do Claude: erro {e.status_code} {e.message[:200]}")
+    except Exception as e:
+        bad(f"Não foi possível testar a chave do Claude: {type(e).__name__}")
+
     # 1. O token consegue ver o número?
     status, body = graph("GET", PHONE_NUMBER_ID, fields="display_phone_number,verified_name,status,platform_type")
     if status == 200:

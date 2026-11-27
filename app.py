@@ -149,7 +149,7 @@ def is_paused(phone: str) -> bool:
 
 
 # --- WhatsApp ----------------------------------------------------------------
-def send_whatsapp(to: str, text: str) -> None:
+def send_whatsapp(to: str, text: str) -> bool:
     resp = requests.post(
         f"https://graph.facebook.com/{GRAPH_VERSION}/{PHONE_NUMBER_ID}/messages",
         headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
@@ -158,6 +158,9 @@ def send_whatsapp(to: str, text: str) -> None:
     )
     if resp.status_code >= 400:
         log.error("Erro ao enviar para %s: %s %s", to, resp.status_code, resp.text)
+        return False
+    log.info("Mensagem enviada para %s", to)
+    return True
 
 
 def notify_owner(text: str) -> None:
@@ -172,16 +175,22 @@ def ask_claude(history: list[dict], phone: str) -> str:
     if country:
         # Mensagem de sistema no fim da conversa: informa o país sem alterar o histórico salvo.
         messages.append({"role": "system", "content": f"Código do telefone do cliente: {country} (a nacionalidade pode ser outra)."})
-    response = claude.beta.messages.create(
+    params = dict(
         model=CLAUDE_MODEL,
         max_tokens=2000,
         system=[{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
         messages=messages,
         output_config={"effort": "low"},  # conversa simples: respostas rápidas e baratas
-        # Se o modelo principal recusar por engano, a API tenta outro modelo automaticamente.
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",
     )
+    try:
+        # Se o modelo principal recusar por engano, a API tenta outro modelo automaticamente.
+        response = claude.beta.messages.create(
+            **params, betas=["server-side-fallback-2026-07-01"], fallbacks="default"
+        )
+    except anthropic.BadRequestError as e:
+        log.warning("Claude recusou os parâmetros extras (%s); tentando chamada simples", e.message)
+        response = claude.messages.create(**params)
+    log.info("Claude respondeu (stop_reason=%s)", response.stop_reason)
     if response.stop_reason == "refusal":
         return f"Vou passar sua mensagem para o David, tudo bem? 🙂\n{HANDOFF_MARKER} a assistente não conseguiu responder automaticamente."
     return "".join(b.text for b in response.content if b.type == "text").strip()
@@ -254,8 +263,15 @@ def handle_message(phone: str, name: str, msg: dict) -> None:
                 f"Para assumir: pausar {phone}\n"
                 f"Para responder: responder {phone} <mensagem>"
             )
-    except Exception:
+    except anthropic.AuthenticationError:
+        log.exception("Chave do Claude inválida")
+        notify_owner("⚠️ O bot não conseguiu responder: a ANTHROPIC_API_KEY no Railway é inválida.")
+    except anthropic.APIStatusError as e:
+        log.exception("Erro na API do Claude")
+        notify_owner(f"⚠️ Erro na API do Claude ao responder {phone}: {e.status_code} {e.message[:200]}")
+    except Exception as e:
         log.exception("Falha ao processar mensagem de %s", phone)
+        notify_owner(f"⚠️ Erro ao responder {phone}: {type(e).__name__}: {str(e)[:200]}")
 
 
 def valid_signature(raw_body: bytes, header: str | None) -> bool:
@@ -278,9 +294,16 @@ def verify():
 @app.post("/webhook")
 def receive():
     if not valid_signature(request.get_data(), request.headers.get("X-Hub-Signature-256")):
+        log.warning("Webhook recusado: assinatura inválida (confira APP_SECRET no Railway)")
         abort(403)
 
     data = request.get_json(silent=True) or {}
+    values = [c.get("value", {}) for e in data.get("entry", []) for c in e.get("changes", [])]
+    log.info(
+        "Webhook recebido: %d mensagem(ns), %d status",
+        sum(len(v.get("messages", [])) for v in values),
+        sum(len(v.get("statuses", [])) for v in values),
+    )
     for entry in data.get("entry", []):
         for change in entry.get("changes", []):
             value = change.get("value", {})

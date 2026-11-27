@@ -28,13 +28,27 @@ from flask import Flask, abort, request
 load_dotenv()
 
 # --- Configuração (vem do arquivo .env) --------------------------------------
-WHATSAPP_TOKEN = os.environ["WHATSAPP_TOKEN"]          # token de acesso da Meta
-PHONE_NUMBER_ID = os.environ["PHONE_NUMBER_ID"]        # ID do número na Meta
-VERIFY_TOKEN = os.environ["VERIFY_TOKEN"]              # senha que você inventa para o webhook
-APP_SECRET = os.environ.get("APP_SECRET", "")          # "Chave secreta do app" da Meta
-OWNER_PHONE = os.environ.get("OWNER_PHONE", "")        # seu celular, ex.: 5511999999999
-GRAPH_VERSION = os.environ.get("GRAPH_VERSION", "v21.0")
-CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")
+def env(name: str, default: str = "") -> str:
+    # strip() remove espaços e quebras de linha que às vezes vêm junto ao colar valores
+    return os.environ.get(name, default).strip().strip('"').strip("'")
+
+
+WHATSAPP_TOKEN = env("WHATSAPP_TOKEN")              # token de acesso da Meta
+PHONE_NUMBER_ID = env("PHONE_NUMBER_ID")            # ID do número na Meta
+VERIFY_TOKEN = env("VERIFY_TOKEN")                  # senha que você inventa para o webhook
+APP_SECRET = env("APP_SECRET")                      # "Chave secreta do app" da Meta
+OWNER_PHONE = re.sub(r"\D", "", env("OWNER_PHONE"))  # seu celular, só números: 5511999999999
+GRAPH_VERSION = env("GRAPH_VERSION", "v21.0")
+CLAUDE_MODEL = env("CLAUDE_MODEL", "claude-opus-5-5")
+ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY")
+
+REQUIRED_VARS = {
+    "ANTHROPIC_API_KEY": ANTHROPIC_API_KEY,
+    "WHATSAPP_TOKEN": WHATSAPP_TOKEN,
+    "PHONE_NUMBER_ID": PHONE_NUMBER_ID,
+    "VERIFY_TOKEN": VERIFY_TOKEN,
+}
+MISSING_VARS = [name for name, value in REQUIRED_VARS.items() if not value]
 HISTORY_LIMIT = 20  # quantas mensagens anteriores de cada aluno o bot lembra
 
 BASE_DIR = Path(__file__).parent
@@ -75,7 +89,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("bot")
 
 app = Flask(__name__)
-claude = anthropic.Anthropic()  # lê ANTHROPIC_API_KEY do ambiente
+claude = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY or "faltando")
+if MISSING_VARS:
+    log.error("Variáveis faltando no Railway: %s", ", ".join(MISSING_VARS))
 db_lock = threading.Lock()
 seen_message_ids: set[str] = set()
 
@@ -242,7 +258,8 @@ def valid_signature(raw_body: bytes, header: str | None) -> bool:
 @app.get("/webhook")
 def verify():
     """A Meta chama isto uma vez para confirmar que o webhook é seu."""
-    if request.args.get("hub.mode") == "subscribe" and request.args.get("hub.verify_token") == VERIFY_TOKEN:
+    token = request.args.get("hub.verify_token", "").strip()
+    if request.args.get("hub.mode") == "subscribe" and VERIFY_TOKEN and token == VERIFY_TOKEN:
         return request.args.get("hub.challenge", ""), 200
     abort(403)
 
@@ -271,7 +288,14 @@ def receive():
 
 @app.get("/")
 def health():
-    return "Bot do WhatsApp no ar ✅", 200
+    if MISSING_VARS:
+        return "⚠️ Bot no ar, mas faltam estas variáveis no Railway: " + ", ".join(MISSING_VARS), 200
+    avisos = []
+    if not APP_SECRET:
+        avisos.append("APP_SECRET não configurado (recomendado)")
+    if not OWNER_PHONE:
+        avisos.append("OWNER_PHONE não configurado (você não receberá avisos)")
+    return "Bot do WhatsApp no ar ✅" + ("<br>" + "<br>".join(avisos) if avisos else ""), 200
 
 
 if __name__ == "__main__":

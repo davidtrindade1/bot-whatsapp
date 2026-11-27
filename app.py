@@ -377,8 +377,11 @@ def diagnostics():
     # 2. Quais contas do WhatsApp (WABA) o token alcança?
     status, body = graph("GET", "debug_token", input_token=WHATSAPP_TOKEN)
     wabas: list[str] = []
+    my_app_id, my_app_name = "", "seu app"
     if status == 200:
         data = body.get("data", {})
+        my_app_id = str(data.get("app_id", ""))
+        my_app_name = data.get("application") or my_app_name
         expires = data.get("expires_at", 0)
         if data.get("is_valid"):
             ok("Token válido" + (" e sem prazo de validade" if not expires else " (ATENÇÃO: este token expira)"))
@@ -418,12 +421,14 @@ def diagnostics():
             (ok if status == 200 and body.get("success") else bad)(
                 "App inscrito na conta agora" if status == 200 else f"Falha ao inscrever: {graph_error(body)}")
         status, body = graph("GET", f"{waba}/subscribed_apps")
-        apps = [a.get("whatsapp_business_api_data", {}).get("name", "?") for a in body.get("data", [])]
-        if apps:
-            ok("Apps inscritos para receber mensagens: " + ", ".join(apps))
+        apps = [a.get("whatsapp_business_api_data", {}) for a in body.get("data", [])]
+        names = ", ".join(a.get("name", "?") for a in apps) or "nenhum"
+        if my_app_id and any(str(a.get("id")) == my_app_id for a in apps):
+            ok(f"O seu app ({my_app_name}) está inscrito e recebe as mensagens. Inscritos: {names}")
         else:
-            bad("NENHUM app inscrito nesta conta: por isso as mensagens não chegam ao bot. "
-                f'<a href="?senha={VERIFY_TOKEN}&waba={waba}&assinar=1">Clique aqui para corrigir</a>')
+            bad(f"O seu app ({my_app_name}) NÃO está inscrito nesta conta, por isso as mensagens não "
+                f"chegam ao bot. Inscritos hoje: {names}. "
+                f'<a href="?senha={VERIFY_TOKEN}&waba={waba}&assinar=1">Clique aqui para inscrever o seu app</a>')
 
     page = "<br>".join(lines)
     return (f'<meta charset="utf-8"><meta name="viewport" content="width=device-width">'

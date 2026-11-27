@@ -332,6 +332,93 @@ def health():
     return "Bot do WhatsApp no ar ✅" + ("<br>" + "<br>".join(avisos) if avisos else ""), 200
 
 
+def graph(method: str, path: str, **params) -> tuple[int, dict]:
+    """Chamada à API da Meta com o token do bot. Retorna (status HTTP, resposta em JSON)."""
+    resp = requests.request(
+        method,
+        f"https://graph.facebook.com/{GRAPH_VERSION}/{path}",
+        headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
+        params=params,
+        timeout=30,
+    )
+    try:
+        return resp.status_code, resp.json()
+    except ValueError:
+        return resp.status_code, {"texto": resp.text[:300]}
+
+
+def graph_error(body: dict) -> str:
+    err = body.get("error", {})
+    return f'{err.get("message", body)} (código {err.get("code", "?")})'
+
+
+@app.get("/diagnostico")
+def diagnostics():
+    """Verifica a ligação com a Meta. Uso: /diagnostico?senha=SEU_VERIFY_TOKEN (&assinar=1 para corrigir)."""
+    if not VERIFY_TOKEN or request.args.get("senha", "").strip() != VERIFY_TOKEN:
+        abort(403)
+    lines: list[str] = []
+
+    def ok(msg): lines.append(f"✅ {msg}")
+    def bad(msg): lines.append(f"❌ {msg}")
+    def info(msg): lines.append(f"ℹ️ {msg}")
+
+    if MISSING_VARS:
+        bad("Variáveis faltando: " + ", ".join(MISSING_VARS))
+
+    # 1. O token consegue ver o número?
+    status, body = graph("GET", PHONE_NUMBER_ID, fields="display_phone_number,verified_name,status,platform_type")
+    if status == 200:
+        ok(f'Número {body.get("display_phone_number")} ({body.get("verified_name")}): '
+           f'status {body.get("status")}, plataforma {body.get("platform_type")}')
+    else:
+        bad(f"O token não consegue acessar o PHONE_NUMBER_ID: {graph_error(body)}")
+
+    # 2. Quais contas do WhatsApp (WABA) o token alcança?
+    status, body = graph("GET", "debug_token", input_token=WHATSAPP_TOKEN)
+    wabas: list[str] = []
+    if status == 200:
+        data = body.get("data", {})
+        expires = data.get("expires_at", 0)
+        if data.get("is_valid"):
+            ok("Token válido" + (" e sem prazo de validade" if not expires else " (ATENÇÃO: este token expira)"))
+        else:
+            bad("O token está inválido ou expirado. Gere um novo token permanente.")
+        scopes = {s.get("scope"): s.get("target_ids", []) for s in data.get("granular_scopes", [])}
+        for needed in ("whatsapp_business_messaging", "whatsapp_business_management"):
+            (ok if needed in scopes else bad)(f"Permissão {needed}")
+        wabas = scopes.get("whatsapp_business_management", [])
+        if not wabas:
+            bad("O token não está ligado a nenhuma conta do WhatsApp. Atribua a conta do WhatsApp ao usuário do sistema.")
+    else:
+        bad(f"Não foi possível analisar o token: {graph_error(body)}")
+
+    # 3. Cada conta tem o número? O app está inscrito para receber as mensagens?
+    for waba in wabas:
+        status, body = graph("GET", f"{waba}/phone_numbers", fields="id,display_phone_number")
+        numbers = [n.get("id") for n in body.get("data", [])] if status == 200 else []
+        if PHONE_NUMBER_ID not in numbers:
+            info(f"Conta {waba}: não contém o seu número (ignorada)")
+            continue
+        ok(f"Conta do WhatsApp {waba} contém o seu número")
+        if request.args.get("assinar") == "1":
+            status, body = graph("POST", f"{waba}/subscribed_apps")
+            (ok if status == 200 and body.get("success") else bad)(
+                "App inscrito na conta agora" if status == 200 else f"Falha ao inscrever: {graph_error(body)}")
+        status, body = graph("GET", f"{waba}/subscribed_apps")
+        apps = [a.get("whatsapp_business_api_data", {}).get("name", "?") for a in body.get("data", [])]
+        if apps:
+            ok("Apps inscritos para receber mensagens: " + ", ".join(apps))
+        else:
+            bad("NENHUM app inscrito nesta conta: por isso as mensagens não chegam ao bot. "
+                f'<a href="?senha={VERIFY_TOKEN}&assinar=1">Clique aqui para corrigir</a>')
+
+    page = "<br>".join(lines)
+    return (f'<meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+            f'<div style="font:16px/1.7 system-ui;padding:16px;max-width:760px">'
+            f"<h2>Diagnóstico do bot</h2>{page}</div>"), 200
+
+
 @app.get("/privacidade")
 def privacy_policy():
     """Política de privacidade pública (a Meta exige o link para publicar o app)."""

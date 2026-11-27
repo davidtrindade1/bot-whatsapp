@@ -19,6 +19,8 @@ import os
 import re
 import sqlite3
 import threading
+from collections import deque
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import anthropic
@@ -95,6 +97,13 @@ if MISSING_VARS:
     log.error("Variáveis faltando no Railway: %s", ", ".join(MISSING_VARS))
 db_lock = threading.Lock()
 seen_message_ids: set[str] = set()
+EVENTS: deque[str] = deque(maxlen=30)  # últimos acontecimentos, exibidos em /diagnostico
+
+
+def event(msg: str) -> None:
+    """Registra um acontecimento (sem conteúdo de mensagens) para a página de diagnóstico."""
+    hora = datetime.now(timezone(timedelta(hours=-3))).strftime("%d/%m %H:%M:%S")
+    EVENTS.append(f"{hora} — {msg}")
 
 
 # --- Banco de dados (histórico e pausas) -------------------------------------
@@ -158,8 +167,14 @@ def send_whatsapp(to: str, text: str) -> bool:
     )
     if resp.status_code >= 400:
         log.error("Erro ao enviar para %s: %s %s", to, resp.status_code, resp.text)
+        try:
+            detail = resp.json().get("error", {}).get("message", "")
+        except ValueError:
+            detail = resp.text[:150]
+        event(f"❌ Falha ao enviar para {to}: HTTP {resp.status_code} {detail[:200]}")
         return False
     log.info("Mensagem enviada para %s", to)
+    event(f"✅ Mensagem enviada para {to}")
     return True
 
 
@@ -191,6 +206,7 @@ def ask_claude(history: list[dict], phone: str) -> str:
         log.warning("Claude recusou os parâmetros extras (%s); tentando chamada simples", e.message)
         response = claude.messages.create(**params)
     log.info("Claude respondeu (stop_reason=%s)", response.stop_reason)
+    event(f"🤖 Claude respondeu (stop_reason={response.stop_reason})")
     if response.stop_reason == "refusal":
         return f"Vou passar sua mensagem para o David, tudo bem? 🙂\n{HANDOFF_MARKER} a assistente não conseguiu responder automaticamente."
     return "".join(b.text for b in response.content if b.type == "text").strip()
@@ -265,12 +281,15 @@ def handle_message(phone: str, name: str, msg: dict) -> None:
             )
     except anthropic.AuthenticationError:
         log.exception("Chave do Claude inválida")
+        event("❌ Chave do Claude (ANTHROPIC_API_KEY) inválida")
         notify_owner("⚠️ O bot não conseguiu responder: a ANTHROPIC_API_KEY no Railway é inválida.")
     except anthropic.APIStatusError as e:
         log.exception("Erro na API do Claude")
+        event(f"❌ Erro na API do Claude: {e.status_code} {e.message[:200]}")
         notify_owner(f"⚠️ Erro na API do Claude ao responder {phone}: {e.status_code} {e.message[:200]}")
     except Exception as e:
         log.exception("Falha ao processar mensagem de %s", phone)
+        event(f"❌ Erro ao processar mensagem de {phone}: {type(e).__name__}: {str(e)[:200]}")
         notify_owner(f"⚠️ Erro ao responder {phone}: {type(e).__name__}: {str(e)[:200]}")
 
 
@@ -295,6 +314,7 @@ def verify():
 def receive():
     if not valid_signature(request.get_data(), request.headers.get("X-Hub-Signature-256")):
         log.warning("Webhook recusado: assinatura inválida (confira APP_SECRET no Railway)")
+        event("❌ Webhook recusado: assinatura inválida — a APP_SECRET no Railway não confere com a do app")
         abort(403)
 
     data = request.get_json(silent=True) or {}
@@ -304,6 +324,13 @@ def receive():
         sum(len(v.get("messages", [])) for v in values),
         sum(len(v.get("statuses", [])) for v in values),
     )
+    for v in values:
+        for m in v.get("messages", []):
+            event(f"📩 Mensagem recebida de {m.get('from')} (tipo {m.get('type')})")
+        for s in v.get("statuses", []):
+            erro = "; ".join(e.get("title", "") + " " + e.get("message", "") for e in s.get("errors", []))
+            if s.get("status") == "failed":
+                event(f"❌ Meta informou falha na entrega para {s.get('recipient_id')}: {erro[:200]}")
     for entry in data.get("entry", []):
         for change in entry.get("changes", []):
             value = change.get("value", {})
@@ -430,6 +457,8 @@ def diagnostics():
                 f"chegam ao bot. Inscritos hoje: {names}. "
                 f'<a href="?senha={VERIFY_TOKEN}&waba={waba}&assinar=1">Clique aqui para inscrever o seu app</a>')
 
+    lines.append("<h3>Últimos acontecimentos (desde o último reinício)</h3>")
+    lines += list(reversed(EVENTS)) or ["Nenhum ainda: nenhuma mensagem chegou ao bot desde o último reinício."]
     page = "<br>".join(lines)
     return (f'<meta charset="utf-8"><meta name="viewport" content="width=device-width">'
             f'<div style="font:16px/1.7 system-ui;padding:16px;max-width:760px">'
